@@ -27,6 +27,37 @@ fn get_timezone() -> Tz {
     timezone.parse().unwrap()
 }
 
+/// Connects to TimescaleDB when there is no connection yet (it was down at startup)
+/// or the old one has closed (database restart, connection killed), so a database
+/// outage doesn't stop the logging until someone restarts the program.
+async fn ensure_timescale_connection(client: &mut Option<tokio_postgres::Client>) {
+    if !timescale::is_enabled() {
+        return;
+    }
+    if client.as_ref().is_some_and(|c| !c.is_closed()) {
+        return;
+    }
+    let had_connection = client.is_some();
+    // Without a limit an unreachable host could hold up the whole logging loop.
+    let result = match tokio::time::timeout(Duration::from_secs(10), timescale::connect_to_db()).await {
+        Ok(result) => result.map_err(|err| err.to_string()),
+        Err(_) => Err("timed out after 10 s".to_string()),
+    };
+    match result {
+        Ok(new_client) => {
+            info!(
+                "{} timescale database",
+                if had_connection { "Reconnected to" } else { "Connected to" }
+            );
+            *client = Some(new_client);
+        }
+        Err(err) => {
+            *client = None;
+            error!("Failed to connect to timescale database, retrying on the next round: {}", err);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     dotenv().ok();
@@ -66,18 +97,9 @@ async fn main() {
         influx_client = Some(influx::connect_to_db().await);
     }
 
-    // Connect to timescale database
+    // Connect to timescale database (retried in the loop if it fails)
     let mut timescale_client: Option<tokio_postgres::Client> = None;
-    if timescale::is_enabled() {
-        match timescale::connect_to_db().await {
-            Ok(client) => {
-                timescale_client = Some(client);
-            }
-            Err(err) => {
-                error!("Failed to connect to timescale database: {}", err);
-            }
-        }
-    }
+    ensure_timescale_connection(&mut timescale_client).await;
 
     // Logging loop
     loop {
@@ -94,6 +116,7 @@ async fn main() {
             Ok(_) => {}
         }
         sleep(Duration::from_millis(fetch_interval)).await;
+        ensure_timescale_connection(&mut timescale_client).await;
         match fetch_and_log_new_entry(
             &influx_client,
             &timescale_client,
